@@ -925,10 +925,7 @@ static void delete_all_windows(struct nvtop_interface *dwin) {
   dwin->process.process_with_option_win = NULL;
   delwin(dwin->shortcut_window);
   delwin(dwin->process.option_window.option_win);
-  free(dwin->process.option_window.row_regions);
-  dwin->process.option_window.row_regions = NULL;
   dwin->process.option_window.row_region_count = 0;
-  dwin->process.option_window.row_region_capacity = 0;
   for (size_t i = 0; i < dwin->num_plots; ++i) {
     delwin(dwin->plots[i].win);
     delwin(dwin->plots[i].plot_window);
@@ -2712,18 +2709,15 @@ static const size_t nvtop_num_signals = ARRAY_SIZE(signalNames) - 1;
 
 static void option_row_regions_clear(struct option_window *option) { option->row_region_count = 0; }
 
+// Every row of either window fits: Cancel and the signals, or Cancel and the
+// fields to sort by
+_Static_assert(ARRAY_SIZE(signalNames) <= MAX_OPTION_ROW_REGIONS, "signal rows exceed MAX_OPTION_ROW_REGIONS");
+_Static_assert(process_field_count + 1 <= MAX_OPTION_ROW_REGIONS, "sort rows exceed MAX_OPTION_ROW_REGIONS");
+
 static void option_row_region_add(struct option_window *option, int row, unsigned option_index,
                                   bool double_click) {
-  if (row < 0)
+  if (row < 0 || option->row_region_count == MAX_OPTION_ROW_REGIONS)
     return;
-  if (option->row_region_count == option->row_region_capacity) {
-    unsigned capacity = option->row_region_capacity ? option->row_region_capacity * 2 : 16;
-    struct option_row_region *regions = realloc(option->row_regions, capacity * sizeof(*regions));
-    if (!regions)
-      return;
-    option->row_regions = regions;
-    option->row_region_capacity = capacity;
-  }
   option->row_regions[option->row_region_count++] =
       (struct option_row_region){(short)row, option_index, double_click};
 }
@@ -3392,8 +3386,6 @@ void update_window_size_to_terminal_size(struct nvtop_interface *inter) {
   erase();
   refresh();
   refresh();
-  // endwin/refresh restore the terminal; ask it again for mouse reports
-  apply_mouse_support(inter);
   // Setup changes need the current extra header rows before rebuilding. Let
   // the next draw combine that pending layout with the new terminal size.
   if (inter->relayout_pending)
@@ -3826,12 +3818,8 @@ int interface_decode_key(int key, struct nvtop_interface *interface) {
 }
 
 enum interface_input_result interface_dispatch_key(int key, struct nvtop_interface *interface, unsigned flags) {
-  if (key == KEY_MOUSE) {
-    key = interface_mouse_event(interface);
-    if (key == ERR)
-      return interface_input_ignored;
-  }
-  if (key == ERR)
+  // A mouse event is decoded by interface_decode_key first
+  if (key == ERR || key == KEY_MOUSE)
     return interface_input_ignored;
   // Text editors consume keys such as q before they reach the main shortcuts.
   if (interface_is_typing_text(interface) && key != KEY_RESIZE) {

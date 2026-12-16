@@ -82,8 +82,9 @@ enum interface_input_flags {
   interface_input_allow_save = 1u << 1,   // F12 saves the configuration
 };
 
-// Applies a key to the interface, including KEY_MOUSE and text entries. Text
-// editors consume keys first, then quit and resize actions, then shortcuts.
+// Applies a key, decoded by interface_decode_key, to the interface, text
+// entries included. Text editors consume keys first, then quit and resize
+// actions, then shortcuts.
 // F9 and F12 only apply when the flags allow them.
 enum interface_input_result interface_dispatch_key(int key, struct nvtop_interface *interface, unsigned flags);
 

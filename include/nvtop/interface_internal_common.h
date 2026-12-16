@@ -111,6 +111,7 @@ struct device_window {
 static const unsigned int option_window_size = 13;
 // A row of the sort or signal window as last drawn, and the option it stands
 // for: the row index of selected_row.
+#define MAX_OPTION_ROW_REGIONS 64
 struct option_row_region {
   short row; // Window row
   unsigned option;
@@ -129,9 +130,8 @@ struct option_window {
   WINDOW *option_win;
   bool last_key_was_number;
   unsigned int input_number;
-  struct option_row_region *row_regions; // As last drawn
+  struct option_row_region row_regions[MAX_OPTION_ROW_REGIONS]; // As last drawn
   unsigned row_region_count;
-  unsigned row_region_capacity;
 };
 
 struct text_entry_position {

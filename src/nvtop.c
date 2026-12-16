@@ -422,6 +422,8 @@ void handle_input_key(int input_char, struct nvtop_interface *interface) {
       return;
   }
   unsigned flags = interface_input_allow_signal | interface_input_allow_save;
+  // A click can stand for a key, ESC included, which is then alone
+  input_char = interface_decode_key(input_char, interface);
   if (interface_dispatch_key(input_char, interface, flags) == interface_input_quit)
     signal_exit = 1;
 }

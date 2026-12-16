@@ -1211,7 +1211,8 @@ cleanup:
 #ifdef BUTTON5_PRESSED
 static bool check_mouse_event_order_both_ways(void) {
   struct nvtop_interface *interface = NULL;
-  enum mouse_event_order saved_order = interface_mouse_event_order();
+  // What the probe finds, restored after the orders forced here
+  enum mouse_event_order actual = interface_mouse_event_order();
   CHECK(resize_terminal(40, 180));
   struct gpu_info gpus[2] = {0};
   struct gpu_process processes[8] = {0};
@@ -1233,7 +1234,7 @@ static bool check_mouse_event_order_both_ways(void) {
   options.process_fields_displayed = process_default_displayed_field();
   interface = initialize_curses(2, 2, 0, options);
   draw_gpu_info_ncurses(2, &devices, interface);
-  enum mouse_event_order actual = interface_mouse_event_order();
+  actual = interface_mouse_event_order();
   CHECK(actual == mouse_event_order_newest_first || actual == mouse_event_order_oldest_first);
   const enum mouse_event_order orders[] = {mouse_event_order_newest_first, mouse_event_order_oldest_first};
   for (unsigned o = 0; o < ARRAY_SIZE(orders); ++o) {
@@ -1253,8 +1254,7 @@ static bool check_mouse_event_order_both_ways(void) {
     CHECK(interface->process.selected_row == (orders[o] == actual ? 4 : 7));
   }
 cleanup:
-  if (saved_order != mouse_event_order_unknown)
-    interface_set_mouse_event_order(saved_order);
+  interface_set_mouse_event_order(actual);
   if (interface)
     clean_ncurses(interface);
   return failure == NULL;
