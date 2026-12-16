@@ -51,6 +51,7 @@ enum setup_general_options {
   setup_general_hide_device_headers,
   setup_general_hide_plots,
   setup_general_show_hostname,
+  setup_general_mouse_support,
   setup_general_options_count
 };
 
@@ -61,7 +62,8 @@ static const char *setup_general_option_description[setup_general_options_count]
     "Group device headers with their plots",
     "Hide device headers",
     "Hide plots",
-    "Show the hostname"};
+    "Show the hostname",
+    "Mouse support (Shift and drag to select text)"};
 
 // Header Options
 
@@ -377,6 +379,7 @@ static void draw_setup_window_general(struct nvtop_interface *interface) {
   draw_setup_general_checkbox(interface, setup_general_hide_device_headers, interface->options.hide_device_headers);
   draw_setup_general_checkbox(interface, setup_general_hide_plots, interface->options.hide_plots);
   draw_setup_general_checkbox(interface, setup_general_show_hostname, interface->options.show_hostname);
+  draw_setup_general_checkbox(interface, setup_general_mouse_support, interface->options.mouse_support);
 
   wnoutrefresh(interface->setup_win.single);
 }
@@ -1001,6 +1004,9 @@ static void draw_setup_window_gpu_select(struct nvtop_interface *interface) {
 }
 
 static const char *setup_window_shortcuts[] = {"Enter", "ESC", "Arrow keys", "+/-", "F12"};
+// The key a click on the shortcut stands for, ERR for none: the arrows and +/-
+// are two keys each
+static const int setup_window_shortcut_keys[] = {'\n', 27, ERR, ERR, KEY_F(12)};
 
 static const char *setup_window_shortcut_description[] = {"Toggle", "Exit", "Navigate Menu",
                                                           "Increment/Decrement Values", "Save Config"};
@@ -1026,6 +1032,7 @@ static bool selected_sort_by_field(const struct nvtop_interface *interface, enum
 void draw_setup_window_shortcuts(struct nvtop_interface *interface) {
   WINDOW *window = interface->shortcut_window;
 
+  interface_clear_shortcut_regions(interface);
   wmove(window, 0, 0);
   if (interface->setup_win.editing_text) {
     if (interface->setup_win.text_invalid) {
@@ -1035,13 +1042,20 @@ void draw_setup_window_shortcuts(struct nvtop_interface *interface) {
       wstandend(window);
     }
     int available = getmaxx(window) - getcurx(window) - 1;
-    if (available > 0)
+    if (available > 0) {
+      int start = getcurx(window);
       waddnstr(window, "ESC/Enter: Apply  Ctrl+U: Clear", available);
+      int end = getcurx(window);
+      interface_add_shortcut_region(interface, start, start + 16 < end ? start + 16 : end, '\n');
+      if (start + 18 < end)
+        interface_add_shortcut_region(interface, start + 18, end, 21); // Ctrl+U
+    }
     wclrtoeol(window);
     wnoutrefresh(window);
     return;
   }
   for (size_t i = 0; i < ARRAY_SIZE(setup_window_shortcuts); ++i) {
+    int start = getcurx(window);
     wprintw(window, "%s: ", setup_window_shortcuts[i]);
     wattr_set(window, A_NORMAL, cyan_color, NULL);
     bool edit_users = i == 0 && interface->setup_win.selected_section == setup_process_list_selected &&
@@ -1052,6 +1066,9 @@ void draw_setup_window_shortcuts(struct nvtop_interface *interface) {
     wprintw(window, "%s ",
             edit_users ? "Edit" : sort_priority ? "Raise/Lower Priority" : setup_window_shortcut_description[i]);
     wstandend(window);
+    // Up to the description, without the space after it
+    if (setup_window_shortcut_keys[i] != ERR)
+      interface_add_shortcut_region(interface, start, getcurx(window) - 1, setup_window_shortcut_keys[i]);
   }
   wclrtoeol(window);
   draw_shortcut_bar_hostname(window, interface->options.show_hostname);
@@ -1114,6 +1131,19 @@ static void handle_text_option_input(int key, struct nvtop_interface *interface)
   }
 }
 
+// Shows another section, from its first option
+static void setup_select_section(struct nvtop_interface *interface, enum setup_window_section section) {
+  if (interface->setup_win.selected_section == section)
+    return;
+  interface->setup_win.selected_section = section;
+  interface->setup_win.options_selected[0] = 0;
+  interface->setup_win.options_selected[1] = 0;
+  werase(interface->setup_win.single);
+  werase(interface->setup_win.split[0]);
+  werase(interface->setup_win.split[1]);
+  wnoutrefresh(interface->setup_win.single);
+}
+
 void handle_setup_win_keypress(int keyId, struct nvtop_interface *interface) {
   if (interface->setup_win.visible) {
     if (interface->setup_win.editing_text) {
@@ -1144,13 +1174,7 @@ void handle_setup_win_keypress(int keyId, struct nvtop_interface *interface) {
     case KEY_UP:
       if (interface->setup_win.indentation_level == 0) {
         if (interface->setup_win.selected_section != setup_general_selected) {
-          interface->setup_win.selected_section--;
-          interface->setup_win.options_selected[0] = 0;
-          interface->setup_win.options_selected[1] = 0;
-          werase(interface->setup_win.single);
-          werase(interface->setup_win.split[0]);
-          werase(interface->setup_win.split[1]);
-          wnoutrefresh(interface->setup_win.single);
+          setup_select_section(interface, interface->setup_win.selected_section - 1);
         }
       } else if (setup_header_level_field_selected(interface)) {
         if (interface->setup_win.options_selected[0] != 0)
@@ -1167,14 +1191,7 @@ void handle_setup_win_keypress(int keyId, struct nvtop_interface *interface) {
     case KEY_DOWN:
       if (interface->setup_win.indentation_level == 0) {
         if (interface->setup_win.selected_section + 1 != setup_window_selection_count) {
-
-          interface->setup_win.selected_section++;
-          interface->setup_win.options_selected[0] = 0;
-          interface->setup_win.options_selected[1] = 0;
-          werase(interface->setup_win.single);
-          werase(interface->setup_win.split[0]);
-          werase(interface->setup_win.split[1]);
-          wnoutrefresh(interface->setup_win.single);
+          setup_select_section(interface, interface->setup_win.selected_section + 1);
         }
       } else if (setup_header_level_field_selected(interface)) {
         unsigned last_option = setup_header_last_option(interface);
@@ -1266,6 +1283,8 @@ void handle_setup_win_keypress(int keyId, struct nvtop_interface *interface) {
           interface->options.hide_device_headers = !interface->options.hide_device_headers;
         if (interface->setup_win.options_selected[0] == setup_general_show_hostname)
           interface_toggle_show_hostname(interface);
+        if (interface->setup_win.options_selected[0] == setup_general_mouse_support)
+          interface_toggle_mouse_support(interface);
         if (interface->setup_win.options_selected[0] == setup_general_hide_plots) {
           interface->options.hide_plots = !interface->options.hide_plots;
           // No samples are kept while the charts are hidden, so drop the old
@@ -1464,4 +1483,121 @@ void handle_setup_win_keypress(int keyId, struct nvtop_interface *interface) {
       break;
     }
   }
+}
+
+// Mouse
+
+static unsigned setup_section_option_count(const struct nvtop_interface *interface) {
+  switch (interface->setup_win.selected_section) {
+  case setup_general_selected:
+    return setup_general_options_count;
+  case setup_header_selected:
+    return setup_header_last_option(interface) + 1;
+  case setup_chart_selected:
+    return setup_chart_start_gpu_list + interface->monitored_dev_count;
+  case setup_process_list_selected:
+    return setup_proc_list_options_count;
+  case setup_monitored_gpu_list_selected:
+    return interface->total_dev_count;
+  default:
+    return 0;
+  }
+}
+
+// Whether the options of the section are shown on the left, next to the
+// values of the one selected
+static bool setup_section_is_split(const struct nvtop_interface *interface) {
+  unsigned option = interface->setup_win.options_selected[0];
+  return (interface->setup_win.selected_section == setup_chart_selected && option >= setup_chart_all_gpu) ||
+         (interface->setup_win.selected_section == setup_process_list_selected && option >= setup_proc_list_sort_by);
+}
+
+// The values listed for the option selected, in the right window, from the
+// row of the first one. Returns how many there are.
+static unsigned setup_value_rows(const struct nvtop_interface *interface, unsigned *first_row) {
+  const struct setup_window *setup = &interface->setup_win;
+  if (setup->selected_section == setup_chart_selected) {
+    // Below the title and the maximum of metrics
+    *first_row = 2;
+    unsigned gpu = setup->options_selected[0] - setup_chart_start_gpu_list;
+    bool system_memory =
+        setup->options_selected[0] != setup_chart_all_gpu && chart_gpu_offers_system_memory(interface, gpu);
+    return plot_information_count + system_memory;
+  }
+  *first_row = 1;
+  if (setup->options_selected[0] == setup_proc_list_sort_by)
+    return process_field_displayed_count(interface->options.process_fields_displayed);
+  return process_field_count;
+}
+
+struct mouse_target handle_setup_win_click(struct nvtop_interface *interface, int y, int x) {
+  const struct mouse_target none = {mouse_target_none};
+  struct setup_window *setup = &interface->setup_win;
+  if (!setup->visible || setup->editing_text)
+    return none;
+  // The sections
+  if (wenclose(setup->setup, y, x)) {
+    int row = y - getbegy(setup->setup);
+    if (row < 1 || row > setup_window_selection_count)
+      return none;
+    setup_select_section(interface, row - 1);
+    setup->indentation_level = 0;
+    return (struct mouse_target){.kind = mouse_target_setup_section, .section = row - 1};
+  }
+  bool split = setup_section_is_split(interface);
+  // The options of the section
+  WINDOW *options_win = split ? setup->split[0] : setup->single;
+  if (wenclose(options_win, y, x)) {
+    int row = y - getbegy(options_win);
+    if (row < 1 || (unsigned)row > setup_section_option_count(interface))
+      return none;
+    unsigned option = row - 1;
+    if (setup->options_selected[0] != option)
+      setup->options_selected[1] = 0;
+    setup->options_selected[0] = option;
+    setup->indentation_level = 1;
+    // The percentage of a meter level is a field of its own
+    int col = x - getbegx(options_win);
+    bool field =
+        setup->selected_section == setup_header_selected && setup_header_is_meter_level(option) && col >= 3 && col < 9;
+    if (field)
+      setup->indentation_level = 2;
+    return (struct mouse_target){.kind = field ? mouse_target_setup_field : mouse_target_setup_option,
+                                 .section = setup->selected_section,
+                                 .row = option};
+  }
+  // The values of the option selected
+  if (split && wenclose(setup->split[1], y, x)) {
+    unsigned first_row;
+    unsigned count = setup_value_rows(interface, &first_row);
+    int row = y - getbegy(setup->split[1]);
+    if (row < (int)first_row || (unsigned)row - first_row >= count)
+      return none;
+    setup->options_selected[1] = row - first_row;
+    setup->indentation_level = 2;
+    return (struct mouse_target){.kind = mouse_target_setup_value,
+                                 .section = setup->selected_section,
+                                 .row = setup->options_selected[0],
+                                 .value = setup->options_selected[1]};
+  }
+  return none;
+}
+
+// Whether the option selected is a value that + and - change: the update
+// interval, the encoder and decoder hiding timer, or the percentage of a meter
+// level
+static bool setup_value_selected(const struct setup_window *setup) {
+  unsigned option = setup->options_selected[0];
+  if (setup->selected_section == setup_general_selected)
+    return setup->indentation_level == 1 && option == setup_general_update_interval;
+  if (setup->selected_section == setup_header_selected)
+    return (setup->indentation_level == 1 && option == setup_header_enc_dec_timer) ||
+           (setup->indentation_level == 2 && setup_header_is_meter_level(option));
+  return false;
+}
+
+int setup_win_wheel_key(const struct nvtop_interface *interface, bool up) {
+  if (setup_value_selected(&interface->setup_win))
+    return up ? '+' : '-';
+  return ERR;
 }

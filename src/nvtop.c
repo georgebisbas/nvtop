@@ -62,6 +62,7 @@ static const char helpstring[] =
     "preferences\n"
     "  -p --no-plot              : Disable bar plot\n"
     "     --no-headers           : Hide device headers\n"
+    "     --no-mouse             : Leave the mouse to the terminal\n"
     "  -P --no-processes         : Disable process list\n"
     "  -u --dynamic-memory-units : Scale process memory units automatically\n"
     "  -M --system-memory        : Show the system RAM instead of the device memory for "
@@ -109,7 +110,7 @@ bool vendor_uses_npu_plots(const char *vendor_name) {
 }
 
 // Long-only options take a value past any short option character
-enum { OPT_USER = 256 };
+enum { OPT_USER = 256, OPT_NO_MOUSE };
 
 static const struct option long_opts[] = {
     {.name = "delay", .has_arg = required_argument, .flag = NULL, .val = 'd'},
@@ -135,6 +136,7 @@ static const struct option long_opts[] = {
     {.name = "replay", .has_arg = required_argument, .flag = NULL, .val = 'R'},
     {.name = "type", .has_arg = required_argument, .flag = NULL, .val = 't'},
     {.name = "user", .has_arg = required_argument, .flag = NULL, .val = OPT_USER},
+    {.name = "no-mouse", .has_arg = no_argument, .flag = NULL, .val = OPT_NO_MOUSE},
     {.name = "hide-user", .has_arg = required_argument, .flag = NULL, .val = 'U'},
     {0, 0, 0, 0},
 };
@@ -182,6 +184,9 @@ static void parse_command_line(int argc, char **argv, struct nvtop_cli_options *
       break;
     case 'C':
       cli->no_color = true;
+      break;
+    case OPT_NO_MOUSE:
+      cli->no_mouse = true;
       break;
     case 'f':
       cli->use_fahrenheit = true;
@@ -344,6 +349,9 @@ void setup_interface_options(const struct nvtop_cli_options *cli, unsigned allDe
   interface_normalize_process_sort(allDevicesOptions, allDevicesOptions->process_fields_displayed);
   if (cli->no_color)
     allDevicesOptions->use_color = false;
+  // For this run: F12 saves the choice of the configuration, or of the setup window
+  if (cli->no_mouse)
+    allDevicesOptions->mouse_support = false;
   if (cli->hide_plot)
     allDevicesOptions->hide_plots = true;
   if (cli->hide_headers)
@@ -398,6 +406,8 @@ void apply_system_memory_option(const struct nvtop_cli_options *cli, unsigned al
   }
 }
 
+static void apply_input_key(int input_char, struct nvtop_interface *interface);
+
 // Apply a key read from the terminal. A key requesting to quit sets
 // signal_exit.
 void handle_input_key(int input_char, struct nvtop_interface *interface) {
@@ -406,13 +416,23 @@ void handle_input_key(int input_char, struct nvtop_interface *interface) {
   if (input_char == 27) {
     timeout(0);
     int next = getch();
-    // A resize right after ESC is not an Alt combination: keep it for the
-    // next iteration and handle the ESC alone.
-    if (next == KEY_RESIZE)
+    // A resize or a click right after ESC is not an Alt combination: keep it
+    // for the next iteration and handle the ESC alone.
+    if (next == KEY_RESIZE || next == KEY_MOUSE)
       ungetch(next);
     else if (next != ERR)
       return;
   }
+  // A click can stand for a key, ESC included, which is then alone
+  if (input_char == KEY_MOUSE) {
+    input_char = interface_mouse_event(interface);
+    if (input_char == ERR)
+      return;
+  }
+  apply_input_key(input_char, interface);
+}
+
+static void apply_input_key(int input_char, struct nvtop_interface *interface) {
   // Text editors consume keys such as q before they reach the main shortcuts.
   if (interface_is_typing_text(interface) && input_char != ERR && input_char != KEY_RESIZE) {
     interface_key(input_char, interface);

@@ -172,6 +172,40 @@ void interface_toggle_show_hostname(struct nvtop_interface *interface) {
   nvtop_hostname_changed = true;
 }
 
+// Ask the terminal for the clicks and the wheel, or leave the mouse to it.
+// Reported when pressed, without waiting to tell clicks apart: double-clicks
+// are told by interface_mouse_event.
+static void apply_mouse_support(const struct nvtop_interface *interface) {
+  mmask_t mask = 0;
+  if (interface->options.mouse_support) {
+    mask = BUTTON1_PRESSED | BUTTON4_PRESSED;
+#ifdef BUTTON5_PRESSED
+    mask |= BUTTON5_PRESSED;
+#endif
+  }
+  mousemask(mask, NULL);
+  mouseinterval(0);
+}
+
+void interface_toggle_mouse_support(struct nvtop_interface *interface) {
+  interface->options.mouse_support = !interface->options.mouse_support;
+  interface->options.saved_mouse_support = interface->options.mouse_support;
+  apply_mouse_support(interface);
+}
+
+void interface_clear_shortcut_regions(struct nvtop_interface *interface) { interface->shortcut_regions.count = 0; }
+
+void interface_add_shortcut_region(struct nvtop_interface *interface, int start, int end, int key) {
+  struct shortcut_regions *regions = &interface->shortcut_regions;
+  // What the bar could not fit cannot be clicked
+  int cols = getmaxx(interface->shortcut_window);
+  if (end > cols)
+    end = cols;
+  if (start >= end || regions->count == MAX_SHORTCUT_REGIONS)
+    return;
+  regions->regions[regions->count++] = (struct shortcut_region){(short)start, (short)end, key};
+}
+
 void draw_shortcut_bar_hostname(WINDOW *win, bool show_hostname) {
   if (!nvtop_hostname_is_label && !show_hostname)
     return;
@@ -926,6 +960,7 @@ struct nvtop_interface *initialize_curses(unsigned total_devices, unsigned devic
   noecho();
   keypad(stdscr, TRUE);
   curs_set(0);
+  apply_mouse_support(interface);
 
   // Hide decode and encode if not active for some time
   if (interface->options.encode_decode_hiding_timer > 0.) {
@@ -2198,6 +2233,23 @@ static const char *columnName[process_field_count] = {
     "PID", "USER", "DEV", "TYPE", "DEV%", "ENC", "DEC", "DEV MEM", "CPU%", "HOST MEM", "Command",
 };
 
+// The field of the process list header at the column, counted from the start
+// of the line, as print_processes_on_screen lays the header out. The command
+// takes the rest of the line. process_field_count for none.
+static enum process_field process_field_at_column(unsigned column, process_field_displayed fields_to_display) {
+  unsigned start = 0;
+  for (enum process_field i = process_pid; i < process_field_count; ++i) {
+    if (!process_is_field_displayed(i, fields_to_display))
+      continue;
+    unsigned name_length = strlen(columnName[i]);
+    unsigned width = (sizeof_process_field[i] > name_length ? sizeof_process_field[i] : name_length) + 1;
+    if (column < start + width || i == process_command)
+      return i;
+    start += width;
+  }
+  return process_field_count;
+}
+
 static void update_selected_offset_with_window_size(unsigned int *selected_row, unsigned int *offset,
                                                     unsigned int row_available_to_draw, unsigned int num_to_draw) {
 
@@ -2295,6 +2347,7 @@ static void print_processes_on_screen(all_processes all_procs, struct process_wi
   rows -= 1;
 
   update_selected_offset_with_window_size(&process->selected_row, &process->offset, rows, all_procs.processes_count);
+  process->displayed_count = all_procs.processes_count;
   if (process->offset_column + cols >= process_buffer_line_size)
     process->offset_column = process_buffer_line_size - cols - 1;
 
@@ -2744,11 +2797,13 @@ static const char *option_selection_sort[][2] = {
     {"+", "Ascending"},
     {"-", "Descending"},
 };
+static const int option_selection_sort_keys[] = {'\n', 27, '+', '-'};
 
 static const char *option_selection_kill[][2] = {
     {"Enter", "Send"},
     {"ESC", "Cancel"},
 };
+static const int option_selection_kill_keys[] = {'\n', 27};
 
 static const unsigned int option_selection_width = 8;
 
@@ -2828,20 +2883,25 @@ void interface_draw_text_entry(WINDOW *window, const char *text, struct text_ent
 }
 
 // Leave the final cell unused so a one-row window never wraps while drawing.
-static void draw_bounded_shortcut(WINDOW *window, const char *key, const char *description) {
+// A click on the shortcut stands for key_code.
+static void draw_bounded_shortcut(struct nvtop_interface *interface, const char *key, const char *description,
+                                  int key_code) {
+  WINDOW *window = interface->shortcut_window;
   char label[64];
   snprintf(label, sizeof(label), "%s: ", key);
-  int available = getmaxx(window) - getcurx(window) - 1;
+  int start = getcurx(window);
+  int available = getmaxx(window) - start - 1;
   if (available <= 0)
     return;
   waddnstr(window, label, available);
   available = getmaxx(window) - getcurx(window) - 1;
-  if (available <= 0)
-    return;
-  wattr_set(window, A_NORMAL, cyan_color, NULL);
-  snprintf(label, sizeof(label), "%-*s", option_selection_width, description);
-  waddnstr(window, label, available);
-  wstandend(window);
+  if (available > 0) {
+    wattr_set(window, A_NORMAL, cyan_color, NULL);
+    snprintf(label, sizeof(label), "%-*s", option_selection_width, description);
+    waddnstr(window, label, available);
+    wstandend(window);
+  }
+  interface_add_shortcut_region(interface, start, getcurx(window), key_code);
 }
 
 // Filter, Sort and Kill are meaningless without a process list on screen
@@ -2860,6 +2920,7 @@ static void draw_process_shortcuts(struct nvtop_interface *interface) {
   nvtop_hostname_changed = false;
   WINDOW *win = interface->shortcut_window;
   enum nvtop_option_window_state current_state = interface->process.option_window.state;
+  interface_clear_shortcut_regions(interface);
   wmove(win, 0, 0);
   switch (current_state) {
   case nvtop_option_state_hidden:
@@ -2868,6 +2929,7 @@ static void draw_process_shortcuts(struct nvtop_interface *interface) {
       // Put the active query first, so it remains visible on narrow terminals.
       int available = getmaxx(win) - 1;
       waddnstr(win, "Filter: ", available);
+      int query_start = getcurx(win);
       int query_cols = available / 2 - getcurx(win) - 2;
       if (query_cols < 1)
         query_cols = available - getcurx(win);
@@ -2882,6 +2944,8 @@ static void draw_process_shortcuts(struct nvtop_interface *interface) {
         }
         wstandend(win);
       }
+      // Clicking the query edits it
+      interface_add_shortcut_region(interface, 0, getcurx(win) > query_start ? getcurx(win) : query_start, '/');
       available = getmaxx(win) - getcurx(win) - 1;
       if (available > 0)
         waddnstr(win, "  ", available);
@@ -2897,7 +2961,7 @@ static void draw_process_shortcuts(struct nvtop_interface *interface) {
 
       char key[8];
       snprintf(key, sizeof(key), "F%s", num);
-      draw_bounded_shortcut(win, key, option_selection_hidden[i]);
+      draw_bounded_shortcut(interface, key, option_selection_hidden[i], KEY_F(atoi(num)));
     }
     break;
   case nvtop_option_state_filter: {
@@ -2909,17 +2973,29 @@ static void draw_process_shortcuts(struct nvtop_interface *interface) {
       hint = available >= 21 ? "  Enter: Apply" : "";
     int field_width = available - strlen(hint);
     interface_draw_text_entry(win, interface->process.filter, &interface->process.filter_position, field_width);
+    int hint_start = getcurx(win);
     waddnstr(win, hint, getmaxx(win) - getcurx(win) - 1);
+    // The hint starts with two spaces, "Enter: Apply" is 12 columns and the
+    // two spaces after it lead to "ESC: Clear"
+    int hint_end = getcurx(win);
+    if (hint[0]) {
+      interface_add_shortcut_region(interface, hint_start + 2, hint_start + 14 < hint_end ? hint_start + 14 : hint_end,
+                                    '\n');
+      if (strlen(hint) > 14)
+        interface_add_shortcut_region(interface, hint_start + 16, hint_end, 27);
+    }
     break;
   }
   case nvtop_option_state_kill:
     for (size_t i = 0; i < ARRAY_SIZE(option_selection_kill); ++i) {
-      draw_bounded_shortcut(win, option_selection_kill[i][0], option_selection_kill[i][1]);
+      draw_bounded_shortcut(interface, option_selection_kill[i][0], option_selection_kill[i][1],
+                            option_selection_kill_keys[i]);
     }
     break;
   case nvtop_option_state_sort_by:
     for (size_t i = 0; i < ARRAY_SIZE(option_selection_sort); ++i) {
-      draw_bounded_shortcut(win, option_selection_sort[i][0], option_selection_sort[i][1]);
+      draw_bounded_shortcut(interface, option_selection_sort[i][0], option_selection_sort[i][1],
+                            option_selection_sort_keys[i]);
     }
     break;
   default:
@@ -3483,6 +3559,184 @@ void interface_key(int keyId, struct nvtop_interface *interface) {
     break;
   }
   interface->process.option_window.last_key_was_number = (keyId >= '0' && keyId <= '9');
+}
+
+// Mouse
+
+// The rows of the process list a turn of the wheel scrolls through
+#define MOUSE_WHEEL_ROWS 3
+// The most seconds between the two clicks of a double-click
+#define MOUSE_DOUBLE_CLICK_SECONDS 0.3
+
+// A click in the process list or in the sort and kill windows next to it, at
+// (y, x) on the screen. Selects the row or sorts by the column clicked.
+// Returns the target of the click, for a double-click to apply it: only the
+// rows of the sort window. A signal is only sent with Enter, or its shortcut:
+// two clicks delayed while nvtop is busy are handled one right after the
+// other, and would look like a double-click.
+static struct mouse_target process_list_click(struct nvtop_interface *interface, int y, int x) {
+  const struct mouse_target none = {mouse_target_none};
+  struct process_window *process = &interface->process;
+  struct option_window *option_window = &process->option_window;
+  if (!process_list_shown(&interface->options) || !process->process_win)
+    return none;
+  if (process_option_window_is_open(process)) {
+    // The process acted on stays the one selected: only the window's rows are clicked
+    WINDOW *win = option_window->option_win;
+    if (!wenclose(win, y, x))
+      return none;
+    int row = y - getbegy(win);
+    // The title, then the rows from the offset on, Cancel first
+    unsigned count = option_window->state == nvtop_option_state_kill
+                         ? nvtop_num_signals + 1
+                         : process_field_displayed_count(interface->options.process_fields_displayed) + 1;
+    if (row < 1 || option_window->offset + row - 1 >= count)
+      return none;
+    option_window->selected_row = option_window->offset + row - 1;
+    option_window->last_key_was_number = false;
+    if (option_window->state == nvtop_option_state_kill)
+      return none;
+    return (struct mouse_target){.kind = mouse_target_sort_row, .row = option_window->selected_row};
+  }
+  WINDOW *win = process->process_win;
+  if (!wenclose(win, y, x))
+    return none;
+  int row = y - getbegy(win), col = x - getbegx(win);
+  if (row == 0) {
+    // Not while the filter is typed, when the keys cannot sort either
+    if (option_window->state != nvtop_option_state_hidden)
+      return none;
+    enum process_field field =
+        process_field_at_column(col + process->offset_column, interface->options.process_fields_displayed);
+    if (field == process_field_count)
+      return none;
+    if (interface->options.process_sort_count && interface->options.process_sort_fields[0] == field)
+      interface->options.sort_descending_order = !interface->options.sort_descending_order;
+    else
+      interface_set_process_sort(&interface->options, field);
+    return none;
+  }
+  unsigned index = process->offset + row - 1;
+  if (index < process->displayed_count)
+    process->selected_row = index;
+  return none;
+}
+
+// A turn of the wheel at (y, x). Returns the key it stands for, or ERR.
+static int mouse_wheel(struct nvtop_interface *interface, int y, int x, bool up) {
+  int key = up ? KEY_UP : KEY_DOWN;
+  if (interface->setup_win.visible) {
+    if (interface->setup_win.editing_text || !wenclose(interface->setup_win.clean_space, y, x))
+      return ERR;
+    return setup_win_wheel_key(interface, up);
+  }
+  struct process_window *process = &interface->process;
+  if (!process_list_shown(&interface->options) || !process->process_win)
+    return ERR;
+  // Over the list or the sort and kill windows next to it, the arrows move
+  // through the options
+  if (process_option_window_is_open(process)) {
+    if (wenclose(process->option_window.option_win, y, x) || wenclose(process->process_with_option_win, y, x))
+      return key;
+    return ERR;
+  }
+  if (!wenclose(process->process_win, y, x))
+    return ERR;
+  unsigned count = process->displayed_count;
+  if (!count)
+    return ERR;
+  // The list scrolls, and the selection with it, on the same row of the
+  // screen. At either end, the list stops and the selection goes on to the
+  // first or last process. Both stay within the list: the turns of the wheel
+  // can be handled before it is drawn again.
+  unsigned visible = getmaxy(process->process_win) - 1; // Below the header
+  unsigned last_offset = count > visible ? count - visible : 0;
+  if (up) {
+    process->offset = process->offset > MOUSE_WHEEL_ROWS ? process->offset - MOUSE_WHEEL_ROWS : 0;
+    process->selected_row = process->selected_row > MOUSE_WHEEL_ROWS ? process->selected_row - MOUSE_WHEEL_ROWS : 0;
+  } else {
+    process->offset =
+        process->offset + MOUSE_WHEEL_ROWS < last_offset ? process->offset + MOUSE_WHEEL_ROWS : last_offset;
+    process->selected_row =
+        process->selected_row + MOUSE_WHEEL_ROWS < count ? process->selected_row + MOUSE_WHEEL_ROWS : count - 1;
+  }
+  return ERR;
+}
+
+// The next mouse event, oldest first. Ncurses can read several at once for a
+// single KEY_MOUSE, and then hands them out newest first: they are kept here
+// in order, and KEY_MOUSE is pushed back for each one left, so that the
+// interface is drawn between them as when they come one by one.
+static bool next_mouse_event(struct nvtop_interface *interface, MEVENT *event) {
+  MEVENT newest_first[MAX_PENDING_MOUSE_EVENTS];
+  unsigned count = 0;
+  MEVENT read;
+  while (getmouse(&read) == OK)
+    if (count < MAX_PENDING_MOUSE_EVENTS)
+      newest_first[count++] = read;
+  while (count-- > 0)
+    if (interface->pending_mouse_count < MAX_PENDING_MOUSE_EVENTS)
+      interface->pending_mouse[interface->pending_mouse_count++] = newest_first[count];
+  if (!interface->pending_mouse_count)
+    return false;
+  *event = interface->pending_mouse[0];
+  memmove(interface->pending_mouse, interface->pending_mouse + 1,
+          --interface->pending_mouse_count * sizeof(*interface->pending_mouse));
+  if (interface->pending_mouse_count)
+    ungetch(KEY_MOUSE);
+  return true;
+}
+
+int interface_mouse_event(struct nvtop_interface *interface) {
+  MEVENT event;
+  if (!next_mouse_event(interface, &event))
+    return ERR;
+  // Those read before the mouse was turned off are dropped
+  if (!interface->options.mouse_support) {
+    interface->pending_mouse_count = 0;
+    return ERR;
+  }
+  bool wheel_up = event.bstate & BUTTON4_PRESSED, wheel_down = false;
+#ifdef BUTTON5_PRESSED
+  wheel_down = event.bstate & BUTTON5_PRESSED;
+#endif
+  if (wheel_up || wheel_down)
+    return mouse_wheel(interface, event.y, event.x, wheel_up);
+  if (!(event.bstate & BUTTON1_PRESSED))
+    return ERR;
+  nvtop_time now;
+  nvtop_get_current_time(&now);
+  // A shortcut stands for its key
+  WINDOW *bar = interface->shortcut_window;
+  if (wenclose(bar, event.y, event.x)) {
+    interface->last_click.target.kind = mouse_target_none;
+    int col = event.x - getbegx(bar), key = ERR;
+    for (unsigned i = 0; i < interface->shortcut_regions.count && key == ERR; ++i) {
+      const struct shortcut_region *region = &interface->shortcut_regions.regions[i];
+      if (col >= region->start && col < region->end)
+        key = region->key;
+    }
+    // A double-click on a shortcut acts once: the second click would toggle
+    // back what the first did, or land on another shortcut once the bar is
+    // drawn again. A third click soon after is ignored too. Clicks elsewhere
+    // on the bar act at once.
+    bool repeated = interface->bar_clicked && col == interface->last_bar_column &&
+                    nvtop_difftime(interface->last_bar_click, now) <= MOUSE_DOUBLE_CLICK_SECONDS;
+    interface->bar_clicked = true;
+    interface->last_bar_click = now;
+    interface->last_bar_column = col;
+    return repeated ? ERR : key;
+  }
+  struct mouse_target target = interface->setup_win.visible ? handle_setup_win_click(interface, event.y, event.x)
+                                                            : process_list_click(interface, event.y, event.x);
+  // A second click on the same target applies it, as Enter does
+  if (target.kind != mouse_target_none && mouse_target_equal(target, interface->last_click.target) &&
+      nvtop_difftime(interface->last_click.when, now) <= MOUSE_DOUBLE_CLICK_SECONDS) {
+    interface->last_click.target.kind = mouse_target_none;
+    return '\n';
+  }
+  interface->last_click = (struct mouse_click){target, now};
+  return ERR;
 }
 
 bool interface_freeze_processes(struct nvtop_interface *interface) {

@@ -59,6 +59,11 @@ void update_window_size_to_terminal_size(struct nvtop_interface *inter);
 
 void interface_key(int keyId, struct nvtop_interface *inter);
 
+// After getch returned KEY_MOUSE: applies the click or the turn of the wheel
+// to the interface. Returns the key it stands for, to be handled as if it had
+// been typed (a shortcut of the bottom bar, Enter for a double-click), or ERR.
+int interface_mouse_event(struct nvtop_interface *interface);
+
 bool is_escape_for_quit(struct nvtop_interface *inter);
 
 // Whether Esc clears an applied process filter shown on screen instead of quitting.
