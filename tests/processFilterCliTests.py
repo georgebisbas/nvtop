@@ -160,7 +160,21 @@ class InteractiveMouseTests(unittest.TestCase):
             read_until(lambda: b"Filter test GPU" in output, 5)
             self.assertIn(b"Filter test GPU", output)
             for key in keys:
-                os.write(master, key)
+                if isinstance(key, signal.Signals):
+                    process.send_signal(key)
+                    if key == signal.SIGSTOP:
+                        deadline = time.monotonic() + 2
+                        while process.poll() is None and time.monotonic() < deadline:
+                            try:
+                                if open(f"/proc/{process.pid}/stat").read().split()[2] == "T":
+                                    break
+                            except (OSError, IndexError):
+                                break
+                            time.sleep(0.01)
+                    elif key == signal.SIGCONT:
+                        read_until(lambda: output.count(MOUSE_ON) >= 2, 2)
+                else:
+                    os.write(master, key)
                 time.sleep(0.2)
             read_until(lambda: process.poll() is not None, 2)
             stopped = process.poll() is not None
@@ -206,6 +220,13 @@ class InteractiveMouseTests(unittest.TestCase):
     def test_mouse_reports(self):
         _, output = self.run_interface([], [b"q"])
         self.assertIn(MOUSE_ON, output)
+
+    def test_mouse_reports_after_continue(self):
+        # After a suspend and SIGCONT, the terminal is set up again and nvtop
+        # asks it for mouse reports again.
+        stopped, output = self.run_interface([], [signal.SIGSTOP, signal.SIGCONT, b"q"])
+        self.assertTrue(stopped)
+        self.assertGreaterEqual(output.count(MOUSE_ON), 2)
 
     def test_no_mouse_is_not_saved(self):
         stopped, output = self.run_interface(["--no-mouse"], [b"\x1b[24~", b"q"])  # F12

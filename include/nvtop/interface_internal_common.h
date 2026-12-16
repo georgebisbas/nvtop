@@ -109,6 +109,14 @@ struct device_window {
 };
 
 static const unsigned int option_window_size = 13;
+// A row of the sort or signal window as last drawn, and the option it stands
+// for: the row index of selected_row.
+struct option_row_region {
+  short row; // Window row
+  unsigned option;
+  bool double_click; // A second click applies it, as Enter does
+};
+
 struct option_window {
   enum nvtop_option_window_state state;
   enum nvtop_option_window_state previous_state;
@@ -121,6 +129,9 @@ struct option_window {
   WINDOW *option_win;
   bool last_key_was_number;
   unsigned int input_number;
+  struct option_row_region *row_regions; // As last drawn
+  unsigned row_region_count;
+  unsigned row_region_capacity;
 };
 
 struct text_entry_position {
@@ -131,6 +142,11 @@ struct text_entry_position {
 // Shared ASCII text editing and a viewport that keeps the cursor visible.
 bool interface_edit_text(char *text, size_t capacity, struct text_entry_position *position, int key);
 void interface_draw_text_entry(WINDOW *window, const char *text, struct text_entry_position *position, int width);
+
+struct process_header_region {
+  short start, end; // Columns of the process window, end excluded
+  enum process_field field;
+};
 
 struct process_window {
   unsigned offset;
@@ -143,6 +159,8 @@ struct process_window {
   char filter[64]; // Live filter query, empty string when no process is filtered out
   struct text_entry_position filter_position;
   struct option_window option_window;
+  struct process_header_region header_regions[process_field_count]; // As last drawn
+  unsigned header_region_count;
 };
 
 struct plot_window {
@@ -164,6 +182,23 @@ enum setup_window_section {
   setup_window_selection_count
 };
 
+enum setup_region_kind {
+  setup_region_section, // A section of the left column
+  setup_region_option,  // An option of the section shown
+  setup_region_value,   // A value listed for the option selected
+};
+
+// Something clickable in the setup window as last drawn.
+struct setup_region {
+  WINDOW *window;
+  short row;                    // Row in the window
+  short field_start, field_end; // Percentage field of a meter level option, [start, end)
+  enum setup_region_kind kind;
+  unsigned section;
+  unsigned option; // For an option, or the option whose values are listed
+  unsigned value;  // For a value
+};
+
 struct setup_window {
   unsigned indentation_level;
   enum setup_window_section selected_section;
@@ -179,6 +214,9 @@ struct setup_window {
   unsigned text_option;
   char text_edit[256];
   struct text_entry_position text_position;
+  struct setup_region *regions; // As last drawn
+  unsigned region_count;
+  unsigned region_capacity;
 };
 
 // A clickable span of the shortcut bar, in the columns of its window, and the
@@ -223,6 +261,20 @@ struct mouse_click {
   nvtop_time when;
 };
 
+struct bar_click {
+  nvtop_time when;
+  short column;
+  bool active; // A click on a shortcut armed the double-click guard
+};
+
+// The order in which getmouse returns events read together: newest first
+// before ncurses 6.5.20250913, oldest first since.
+enum mouse_event_order {
+  mouse_event_order_unknown,
+  mouse_event_order_newest_first,
+  mouse_event_order_oldest_first,
+};
+
 #define MAX_PENDING_MOUSE_EVENTS 16
 
 // Keep gpu information every 1 second for 10 minutes
@@ -240,11 +292,9 @@ struct nvtop_interface {
   WINDOW *shortcut_window;
   struct shortcut_regions shortcut_regions; // Of the shortcut bar as last drawn
   struct mouse_click last_click;
-  // The last click on the shortcut bar, for the second click of a
-  // double-click on a shortcut to be ignored
-  nvtop_time last_bar_click;
-  int last_bar_column;
-  bool bar_clicked;
+  // The last click on a shortcut, for the second click of a double-click on it
+  // to be ignored
+  struct bar_click last_bar_click;
   // The mouse events read but not handled yet, oldest first
   MEVENT pending_mouse[MAX_PENDING_MOUSE_EVENTS];
   unsigned pending_mouse_count;
@@ -296,6 +346,10 @@ void interface_clear_shortcut_regions(struct nvtop_interface *interface);
 // A click from column start (included) to end (excluded) of the shortcut bar
 // stands for the key
 void interface_add_shortcut_region(struct nvtop_interface *interface, int start, int end, int key);
+
+// Tests: inspect or force how getmouse orders events read together.
+enum mouse_event_order interface_mouse_event_order(void);
+void interface_set_mouse_event_order(enum mouse_event_order order);
 
 // Selects what the click at (y, x), in screen cells, landed on in the setup
 // window, and returns it

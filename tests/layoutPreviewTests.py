@@ -960,6 +960,20 @@ class MouseTests(unittest.TestCase):
         self.assertEqual(report["selected_row"], 2)
         self.assertGreater(report["selected_pid"], 0)
 
+    def test_click_after_resize(self):
+        # Resizing restores the terminal with endwin/refresh: mouse reports
+        # must be back on for the click to select a process.
+        session = PreviewSession(self.ARGUMENTS)
+        try:
+            session.wait_for(b"SIMULATED")
+            session.resize(52, 180)
+            session.wait_for(b"SIMULATED")
+            self.send_reports(session, self.process_row(2))
+            report = session.dump_report()["process_list"]
+            self.assertEqual(report["selected_row"], 2)
+        finally:
+            self.assertEqual(session.close(), 0)
+
     def test_wheel_moves_the_selection(self):
         list_x, list_y = self.processes["x"] + 2, self.processes["y"] + 2
         wheel = mouse_report(WHEEL_DOWN, list_x, list_y) * 2 + mouse_report(WHEEL_UP, list_x, list_y)

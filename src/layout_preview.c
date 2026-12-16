@@ -684,35 +684,31 @@ int main(int argc, char **argv) {
     draw_gpu_info_ncurses(monitored_count, &monitored, interface);
     draw_preview_shortcuts(interface, monitored_count);
     int key = read_preview_key(&input_state, interval);
-    // A click can stand for a key, then handled as typed
-    if (key == KEY_MOUSE)
-      key = interface_mouse_event(interface);
-    // Text input takes precedence over the preview's q, d and t shortcuts.
-    if (interface_is_typing_text(interface) && key != ERR && key != KEY_RESIZE) {
-      interface_key(key, interface);
-      continue;
-    }
-    if (key == 'd') {
-      dump_requested = true;
-      report = capture_preview_report(interface, extra_rows);
-      break;
-    }
-    if (key == 'q' || (key == KEY_F(10) && is_escape_for_quit(interface)) ||
-        (key == 27 && is_escape_for_quit(interface) && !interface_escape_clears_filter(interface)))
-      break;
+    // A click can stand for a key, then handled as typed or as a preview shortcut
+    key = interface_decode_key(key, interface);
     if (key == KEY_RESIZE) {
       // Refreshing after the signal handler's rebuild can queue another resize.
       // Avoid restoring cooked terminal input a second time as typing resumes.
       if (getbegy(interface->shortcut_window) != getmaxy(stdscr) - 1 ||
           getmaxx(interface->shortcut_window) != getmaxx(stdscr))
         update_window_size_to_terminal_size(interface);
-    } else if (key == 't' && !interface->setup_win.visible) {
-      interface->options.group_headers_with_plots = !interface->options.group_headers_with_plots;
-      update_window_size_to_terminal_size(interface);
-    } else if (key != ERR && key != KEY_F(9) && key != KEY_F(12)) {
-      // Simulated PIDs must never reach the signal menu.
-      interface_key(key, interface);
+      continue;
     }
+    if (!interface_is_typing_text(interface)) {
+      if (key == 'd') {
+        dump_requested = true;
+        report = capture_preview_report(interface, extra_rows);
+        break;
+      }
+      if (key == 't' && !interface->setup_win.visible) {
+        interface->options.group_headers_with_plots = !interface->options.group_headers_with_plots;
+        update_window_size_to_terminal_size(interface);
+        continue;
+      }
+    }
+    // Simulated PIDs must never reach the signal menu, and F12 is disabled
+    if (interface_dispatch_key(key, interface, 0) == interface_input_quit)
+      break;
   }
   clean_ncurses(interface);
   free(gpus);

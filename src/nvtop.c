@@ -406,8 +406,6 @@ void apply_system_memory_option(const struct nvtop_cli_options *cli, unsigned al
   }
 }
 
-static void apply_input_key(int input_char, struct nvtop_interface *interface);
-
 // Apply a key read from the terminal. A key requesting to quit sets
 // signal_exit.
 void handle_input_key(int input_char, struct nvtop_interface *interface) {
@@ -423,76 +421,9 @@ void handle_input_key(int input_char, struct nvtop_interface *interface) {
     else if (next != ERR)
       return;
   }
-  // A click can stand for a key, ESC included, which is then alone
-  if (input_char == KEY_MOUSE) {
-    input_char = interface_mouse_event(interface);
-    if (input_char == ERR)
-      return;
-  }
-  apply_input_key(input_char, interface);
-}
-
-static void apply_input_key(int input_char, struct nvtop_interface *interface) {
-  // Text editors consume keys such as q before they reach the main shortcuts.
-  if (interface_is_typing_text(interface) && input_char != ERR && input_char != KEY_RESIZE) {
-    interface_key(input_char, interface);
-    return;
-  }
-  switch (input_char) {
-  case 27: // ESC alone
-    if (is_escape_for_quit(interface) && !interface_escape_clears_filter(interface))
-      signal_exit = 1;
-    else
-      interface_key(27, interface);
-    break;
-  case KEY_F(10):
-    if (is_escape_for_quit(interface))
-      signal_exit = 1;
-    break;
-  case 'q':
+  unsigned flags = interface_input_allow_signal | interface_input_allow_save;
+  if (interface_dispatch_key(input_char, interface, flags) == interface_input_quit)
     signal_exit = 1;
-    break;
-  case KEY_RESIZE:
-    update_window_size_to_terminal_size(interface);
-    break;
-  case KEY_F(2):
-  case KEY_F(4):
-  case '/':
-  case KEY_F(5):
-  case KEY_F(9):
-  case KEY_F(6):
-  case KEY_F(12):
-  case '+':
-  case '-':
-  case 12: // Ctrl+L
-  case '0':
-  case '1':
-  case '2':
-  case '3':
-  case '4':
-  case '5':
-  case '6':
-  case '7':
-  case '8':
-  case '9':
-    interface_key(input_char, interface);
-    break;
-  case 'k':
-  case KEY_UP:
-  case 'j':
-  case KEY_DOWN:
-  case 'h':
-  case KEY_LEFT:
-  case 'l':
-  case KEY_RIGHT:
-  case KEY_ENTER:
-  case '\n':
-    interface_key(input_char, interface);
-    break;
-  case ERR:
-  default:
-    break;
-  }
 }
 
 // Resize the windows after SIGWINCH, or after SIGCONT since the terminal may

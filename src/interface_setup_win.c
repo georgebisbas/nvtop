@@ -21,6 +21,7 @@
 
 #include "nvtop/interface_setup_win.h"
 #include "nvtop/interface.h"
+#include <stdlib.h>
 #include <string.h>
 #include "nvtop/interface_internal_common.h"
 #include "nvtop/interface_options.h"
@@ -280,9 +281,80 @@ void free_setup_window(struct setup_window *setup_win) {
   delwin(setup_win->single);
   delwin(setup_win->split[0]);
   delwin(setup_win->split[1]);
+  free(setup_win->regions);
+  setup_win->regions = NULL;
+  setup_win->region_count = 0;
+  setup_win->region_capacity = 0;
 }
 
+static struct setup_region *setup_next_region(struct setup_window *setup) {
+  if (setup->region_count == setup->region_capacity) {
+    unsigned capacity = setup->region_capacity ? setup->region_capacity * 2 : 64;
+    struct setup_region *regions = realloc(setup->regions, capacity * sizeof(*regions));
+    if (!regions)
+      return NULL;
+    setup->regions = regions;
+    setup->region_capacity = capacity;
+  }
+  return &setup->regions[setup->region_count++];
+}
+
+static void setup_record_section(struct setup_window *setup, unsigned row, unsigned section) {
+  if (row >= (unsigned)getmaxy(setup->setup))
+    return;
+  struct setup_region *region = setup_next_region(setup);
+  if (!region)
+    return;
+  *region = (struct setup_region){
+      .window = setup->setup,
+      .row = (short)row,
+      .kind = setup_region_section,
+      .section = section,
+  };
+}
+
+static void setup_record_option(struct nvtop_interface *interface, WINDOW *window, unsigned row, unsigned option,
+                                int field_start, int field_end) {
+  struct setup_window *setup = &interface->setup_win;
+  if (!window || row >= (unsigned)getmaxy(window))
+    return;
+  struct setup_region *region = setup_next_region(setup);
+  if (!region)
+    return;
+  if (field_start >= field_end)
+    field_start = field_end = 0;
+  *region = (struct setup_region){
+      .window = window,
+      .row = (short)row,
+      .field_start = (short)field_start,
+      .field_end = (short)field_end,
+      .kind = setup_region_option,
+      .section = setup->selected_section,
+      .option = option,
+  };
+}
+
+static void setup_record_value(struct nvtop_interface *interface, WINDOW *window, unsigned row, unsigned value) {
+  struct setup_window *setup = &interface->setup_win;
+  if (!window || row >= (unsigned)getmaxy(window))
+    return;
+  struct setup_region *region = setup_next_region(setup);
+  if (!region)
+    return;
+  *region = (struct setup_region){
+      .window = window,
+      .row = (short)row,
+      .kind = setup_region_value,
+      .section = setup->selected_section,
+      .option = setup->options_selected[0],
+      .value = value,
+  };
+}
+
+static void setup_clear_regions(struct setup_window *setup) { setup->region_count = 0; }
+
 void show_setup_window(struct nvtop_interface *interface) {
+  setup_clear_regions(&interface->setup_win);
   interface->setup_win.editing_text = false;
   interface->setup_win.visible = true;
   touchwin(interface->setup_win.clean_space);
@@ -316,6 +388,7 @@ static void draw_setup_window_setup(struct nvtop_interface *interface) {
                               sizeof_setup_windows[setup_window_type_setup], A_BOLD, cyan_color);
       }
     }
+    setup_record_section(&interface->setup_win, category + 1, category);
   }
   wnoutrefresh(interface->setup_win.setup);
 }
@@ -380,6 +453,8 @@ static void draw_setup_window_general(struct nvtop_interface *interface) {
   draw_setup_general_checkbox(interface, setup_general_hide_plots, interface->options.hide_plots);
   draw_setup_general_checkbox(interface, setup_general_show_hostname, interface->options.show_hostname);
   draw_setup_general_checkbox(interface, setup_general_mouse_support, interface->options.mouse_support);
+  for (unsigned option = 0; option < setup_general_options_count; ++option)
+    setup_record_option(interface, interface->setup_win.single, option + 1, option, 0, 0);
 
   wnoutrefresh(interface->setup_win.single);
 }
@@ -390,6 +465,10 @@ static void draw_setup_window_general(struct nvtop_interface *interface) {
 static bool setup_header_is_meter_level(unsigned option) {
   return option == setup_header_meter_yellow || option == setup_header_meter_red;
 }
+
+// The percentage field of a meter level row: "[ 75%]"
+static const int setup_meter_level_field_start = 3;
+static const int setup_meter_level_field_width = 6;
 
 // Whether the percentage of a meter level row is selected. Up and down then
 // move to the next row: its percentage if it is the other level row, else its
@@ -515,7 +594,8 @@ static void draw_setup_window_header(struct nvtop_interface *interface) {
       if (interface->setup_win.indentation_level == 1)
         mvwchgat(options_win, option + 1, 0, 3, A_STANDOUT, cyan_color, NULL);
       if (interface->setup_win.indentation_level == 2)
-        mvwchgat(options_win, option + 1, 3, 6, A_STANDOUT, cyan_color, NULL);
+        mvwchgat(options_win, option + 1, setup_meter_level_field_start, setup_meter_level_field_width, A_STANDOUT,
+                 cyan_color, NULL);
     }
   }
 
@@ -538,6 +618,14 @@ static void draw_setup_window_header(struct nvtop_interface *interface) {
               setup_header_system_memory_all_description);
     if (interface->setup_win.indentation_level == 1 && interface->setup_win.options_selected[0] == option)
       mvwchgat(options_win, option + 1, 0, 3, A_STANDOUT, cyan_color, NULL);
+  }
+  for (unsigned option = 0; option <= last_option; ++option) {
+    int field_start = 0, field_end = 0;
+    if (setup_header_is_meter_level(option)) {
+      field_start = setup_meter_level_field_start;
+      field_end = setup_meter_level_field_start + setup_meter_level_field_width;
+    }
+    setup_record_option(interface, options_win, option + 1, option, field_start, field_end);
   }
   wnoutrefresh(options_win);
 }
@@ -658,6 +746,8 @@ static void draw_setup_window_chart(unsigned devices_count, struct list_head *de
     wstandend(option_list_win);
     wprintw(option_list_win, " %s %u", setup_chart_gpu_description, i);
   }
+  for (unsigned option = 0; option < setup_chart_start_gpu_list + devices_count; ++option)
+    setup_record_option(interface, option_list_win, option + 1, option, 0, 0);
   wnoutrefresh(option_list_win);
 
   // Window of list of metric to display in chart (4 maximum)
@@ -718,6 +808,7 @@ static void draw_setup_window_chart(unsigned devices_count, struct list_head *de
       char description[64];
       format_metric_description(description, sizeof(description), i, unit);
       mvwprintw(value_list_win, i + 2, 0, "[%c] %s", option_state_char(option_state), description);
+      setup_record_value(interface, value_list_win, i + 2, i);
       if (interface->setup_win.indentation_level == 2 && interface->setup_win.options_selected[1] == i) {
         mvwchgat(value_list_win, i + 2, 0, 3, A_STANDOUT, cyan_color, NULL);
       }
@@ -728,6 +819,7 @@ static void draw_setup_window_chart(unsigned devices_count, struct list_head *de
       mvwprintw(value_list_win, row, 0, "[%c] %s",
                 option_state_char(interface->options.gpu_specific_opts[selected_gpu].show_system_memory),
                 setup_chart_system_memory_description);
+      setup_record_value(interface, value_list_win, row, plot_information_count);
       if (interface->setup_win.indentation_level == 2 &&
           interface->setup_win.options_selected[1] == plot_information_count)
         mvwchgat(value_list_win, row, 0, 3, A_STANDOUT, cyan_color, NULL);
@@ -894,6 +986,8 @@ static void draw_setup_window_proc_list(struct nvtop_interface *interface) {
     wprintw(option_list_win, " %s", setup_proc_list_option_description[i]);
     wnoutrefresh(option_list_win);
   }
+  for (enum setup_proc_list_options i = setup_proc_list_hide_process_list; i < setup_proc_list_options_count; ++i)
+    setup_record_option(interface, option_list_win, i + 1, i, 0, 0);
 
   if (interface->setup_win.options_selected[0] >= setup_proc_list_sort_by) {
     WINDOW *value_list_win = interface->setup_win.split[1];
@@ -922,6 +1016,7 @@ static void draw_setup_window_proc_list(struct nvtop_interface *interface) {
             mvwchgat(value_list_win, index + 1, 0, marker_width, A_STANDOUT, cyan_color, NULL);
             wmove(value_list_win, field + 2, 0);
           }
+          setup_record_value(interface, value_list_win, index + 1, index);
           index++;
         }
       }
@@ -948,6 +1043,7 @@ static void draw_setup_window_proc_list(struct nvtop_interface *interface) {
         mvwprintw(value_list_win, field + 1, 0, "[%c] %s", option_state_char(option_state),
                   setup_proc_list_value_descriptions[field]);
         wclrtoeol(value_list_win);
+        setup_record_value(interface, value_list_win, field + 1, field);
         if (interface->setup_win.indentation_level == 2 && interface->setup_win.options_selected[1] == field) {
           mvwchgat(value_list_win, field + 1, 0, 3, A_STANDOUT, cyan_color, NULL);
           wmove(value_list_win, field + 2, 0);
@@ -998,6 +1094,7 @@ static void draw_setup_window_gpu_select(struct nvtop_interface *interface) {
     }
     if (interface->setup_win.indentation_level == 1 && interface->setup_win.options_selected[0] == devId)
       mvwchgat(interface->setup_win.single, devId + 1, 0, 3, A_STANDOUT, cyan_color, NULL);
+    setup_record_option(interface, interface->setup_win.single, devId + 1, devId, 0, 0);
   }
 
   wnoutrefresh(interface->setup_win.single);
@@ -1076,6 +1173,7 @@ void draw_setup_window_shortcuts(struct nvtop_interface *interface) {
 }
 
 void draw_setup_window(unsigned devices_count, struct list_head *devices, struct nvtop_interface *interface) {
+  setup_clear_regions(&interface->setup_win);
   draw_setup_window_setup(interface);
   switch (interface->setup_win.selected_section) {
   case setup_general_selected:
@@ -1487,98 +1585,42 @@ void handle_setup_win_keypress(int keyId, struct nvtop_interface *interface) {
 
 // Mouse
 
-static unsigned setup_section_option_count(const struct nvtop_interface *interface) {
-  switch (interface->setup_win.selected_section) {
-  case setup_general_selected:
-    return setup_general_options_count;
-  case setup_header_selected:
-    return setup_header_last_option(interface) + 1;
-  case setup_chart_selected:
-    return setup_chart_start_gpu_list + interface->monitored_dev_count;
-  case setup_process_list_selected:
-    return setup_proc_list_options_count;
-  case setup_monitored_gpu_list_selected:
-    return interface->total_dev_count;
-  default:
-    return 0;
-  }
-}
-
-// Whether the options of the section are shown on the left, next to the
-// values of the one selected
-static bool setup_section_is_split(const struct nvtop_interface *interface) {
-  unsigned option = interface->setup_win.options_selected[0];
-  return (interface->setup_win.selected_section == setup_chart_selected && option >= setup_chart_all_gpu) ||
-         (interface->setup_win.selected_section == setup_process_list_selected && option >= setup_proc_list_sort_by);
-}
-
-// The values listed for the option selected, in the right window, from the
-// row of the first one. Returns how many there are.
-static unsigned setup_value_rows(const struct nvtop_interface *interface, unsigned *first_row) {
-  const struct setup_window *setup = &interface->setup_win;
-  if (setup->selected_section == setup_chart_selected) {
-    // Below the title and the maximum of metrics
-    *first_row = 2;
-    unsigned gpu = setup->options_selected[0] - setup_chart_start_gpu_list;
-    bool system_memory =
-        setup->options_selected[0] != setup_chart_all_gpu && chart_gpu_offers_system_memory(interface, gpu);
-    return plot_information_count + system_memory;
-  }
-  *first_row = 1;
-  if (setup->options_selected[0] == setup_proc_list_sort_by)
-    return process_field_displayed_count(interface->options.process_fields_displayed);
-  return process_field_count;
-}
-
 struct mouse_target handle_setup_win_click(struct nvtop_interface *interface, int y, int x) {
   const struct mouse_target none = {mouse_target_none};
   struct setup_window *setup = &interface->setup_win;
   if (!setup->visible || setup->editing_text)
     return none;
-  // The sections
-  if (wenclose(setup->setup, y, x)) {
-    int row = y - getbegy(setup->setup);
-    if (row < 1 || row > setup_window_selection_count)
-      return none;
-    setup_select_section(interface, row - 1);
-    setup->indentation_level = 0;
-    return (struct mouse_target){.kind = mouse_target_setup_section, .section = row - 1};
-  }
-  bool split = setup_section_is_split(interface);
-  // The options of the section
-  WINDOW *options_win = split ? setup->split[0] : setup->single;
-  if (wenclose(options_win, y, x)) {
-    int row = y - getbegy(options_win);
-    if (row < 1 || (unsigned)row > setup_section_option_count(interface))
-      return none;
-    unsigned option = row - 1;
-    if (setup->options_selected[0] != option)
-      setup->options_selected[1] = 0;
-    setup->options_selected[0] = option;
-    setup->indentation_level = 1;
-    // The percentage of a meter level is a field of its own
-    int col = x - getbegx(options_win);
-    bool field =
-        setup->selected_section == setup_header_selected && setup_header_is_meter_level(option) && col >= 3 && col < 9;
-    if (field)
+  for (unsigned i = 0; i < setup->region_count; ++i) {
+    const struct setup_region *region = &setup->regions[i];
+    if (!wenclose(region->window, y, x) || y - getbegy(region->window) != region->row)
+      continue;
+    switch (region->kind) {
+    case setup_region_section:
+      setup_select_section(interface, region->section);
+      setup->indentation_level = 0;
+      return (struct mouse_target){.kind = mouse_target_setup_section, .section = region->section};
+    case setup_region_option: {
+      bool field = false;
+      if (region->field_end > region->field_start) {
+        int col = x - getbegx(region->window);
+        field = col >= region->field_start && col < region->field_end;
+      }
+      if (setup->options_selected[0] != region->option)
+        setup->options_selected[1] = 0;
+      setup->options_selected[0] = region->option;
+      setup->indentation_level = field ? 2 : 1;
+      return (struct mouse_target){.kind = field ? mouse_target_setup_field : mouse_target_setup_option,
+                                   .section = region->section,
+                                   .row = region->option};
+    }
+    case setup_region_value:
+      setup->options_selected[1] = region->value;
       setup->indentation_level = 2;
-    return (struct mouse_target){.kind = field ? mouse_target_setup_field : mouse_target_setup_option,
-                                 .section = setup->selected_section,
-                                 .row = option};
-  }
-  // The values of the option selected
-  if (split && wenclose(setup->split[1], y, x)) {
-    unsigned first_row;
-    unsigned count = setup_value_rows(interface, &first_row);
-    int row = y - getbegy(setup->split[1]);
-    if (row < (int)first_row || (unsigned)row - first_row >= count)
-      return none;
-    setup->options_selected[1] = row - first_row;
-    setup->indentation_level = 2;
-    return (struct mouse_target){.kind = mouse_target_setup_value,
-                                 .section = setup->selected_section,
-                                 .row = setup->options_selected[0],
-                                 .value = setup->options_selected[1]};
+      return (struct mouse_target){.kind = mouse_target_setup_value,
+                                   .section = region->section,
+                                   .row = region->option,
+                                   .value = region->value};
+    }
   }
   return none;
 }

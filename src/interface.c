@@ -172,13 +172,11 @@ void interface_toggle_show_hostname(struct nvtop_interface *interface) {
   nvtop_hostname_changed = true;
 }
 
-// The order in which getmouse returns the events queued together: the newest
-// first before ncurses 6.5.20250913, the oldest first since.
-static enum {
-  mouse_order_unknown,
-  mouse_order_newest_first,
-  mouse_order_oldest_first,
-} mouse_event_order = mouse_order_unknown;
+static enum mouse_event_order mouse_event_order = mouse_event_order_unknown;
+
+enum mouse_event_order interface_mouse_event_order(void) { return mouse_event_order; }
+
+void interface_set_mouse_event_order(enum mouse_event_order order) { mouse_event_order = order; }
 
 // Marks the events of the probe: real ones have the id 0 or the one of a gpm
 // mouse, and a row on the screen.
@@ -191,7 +189,7 @@ static enum {
 // are dropped. Without a mouse, getmouse never returns any, so it is not
 // probed.
 static void probe_mouse_event_order(void) {
-  if (mouse_event_order != mouse_order_unknown || !has_mouse())
+  if (mouse_event_order != mouse_event_order_unknown || !has_mouse())
     return;
   MEVENT probe = {.id = MOUSE_PROBE_ID, .x = 0, .y = -1, .bstate = BUTTON1_PRESSED};
   bool pushed = ungetmouse(&probe) == OK;
@@ -204,7 +202,7 @@ static void probe_mouse_event_order(void) {
       first = read.x;
   // Without an answer, assume the older ncurses, and probe again next time
   if (pushed && first >= 0)
-    mouse_event_order = first == 0 ? mouse_order_oldest_first : mouse_order_newest_first;
+    mouse_event_order = first == 0 ? mouse_event_order_oldest_first : mouse_event_order_newest_first;
 }
 
 // Ask the terminal for the clicks and the wheel, or leave the mouse to it.
@@ -616,6 +614,8 @@ static void alloc_process_with_option(struct nvtop_interface *interface, unsigne
   interface->process.option_window.selected_row = 0;
   interface->process.option_window.last_key_was_number = false;
   interface->process.option_window.input_number = 0;
+  interface->process.option_window.row_region_count = 0;
+  interface->process.header_region_count = 0;
 }
 
 // Keep titles inside the top border, including when a device name is wider
@@ -925,6 +925,10 @@ static void delete_all_windows(struct nvtop_interface *dwin) {
   dwin->process.process_with_option_win = NULL;
   delwin(dwin->shortcut_window);
   delwin(dwin->process.option_window.option_win);
+  free(dwin->process.option_window.row_regions);
+  dwin->process.option_window.row_regions = NULL;
+  dwin->process.option_window.row_region_count = 0;
+  dwin->process.option_window.row_region_capacity = 0;
   for (size_t i = 0; i < dwin->num_plots; ++i) {
     delwin(dwin->plots[i].win);
     delwin(dwin->plots[i].plot_window);
@@ -2270,23 +2274,6 @@ static const char *columnName[process_field_count] = {
     "PID", "USER", "DEV", "TYPE", "DEV%", "ENC", "DEC", "DEV MEM", "CPU%", "HOST MEM", "Command",
 };
 
-// The field of the process list header at the column, counted from the start
-// of the line, as print_processes_on_screen lays the header out. The command
-// takes the rest of the line. process_field_count for none.
-static enum process_field process_field_at_column(unsigned column, process_field_displayed fields_to_display) {
-  unsigned start = 0;
-  for (enum process_field i = process_pid; i < process_field_count; ++i) {
-    if (!process_is_field_displayed(i, fields_to_display))
-      continue;
-    unsigned name_length = strlen(columnName[i]);
-    unsigned width = (sizeof_process_field[i] > name_length ? sizeof_process_field[i] : name_length) + 1;
-    if (column < start + width || i == process_command)
-      return i;
-    start += width;
-  }
-  return process_field_count;
-}
-
 static void update_selected_offset_with_window_size(unsigned int *selected_row, unsigned int *offset,
                                                     unsigned int row_available_to_draw, unsigned int num_to_draw) {
 
@@ -2402,6 +2389,7 @@ static void print_processes_on_screen(all_processes all_procs, struct process_wi
   int printed = 0;
   int column_sort_start = 0, column_sort_end = sizeof_process_field[0];
   memset(process_print_buffer, 0, sizeof(process_print_buffer));
+  process->header_region_count = 0;
   for (enum process_field i = process_pid; i < process_field_count; ++i) {
     if (i == sort_criterion) {
       column_sort_start = printed;
@@ -2410,8 +2398,22 @@ static void print_processes_on_screen(all_processes all_procs, struct process_wi
     }
     if (!process_is_field_displayed(i, fields_to_display))
       continue;
-    printed += snprintf(&process_print_buffer[printed], process_buffer_line_size - printed, "%*s ",
-                        sizeof_process_field[i], columnName[i]);
+    int field_start = printed;
+    int written = snprintf(&process_print_buffer[printed], process_buffer_line_size - printed, "%*s ",
+                           sizeof_process_field[i], columnName[i]);
+    if (written < 0)
+      written = 0;
+    printed += written;
+    // What part of this column the window shows, for clicks on the header
+    int visible_start = field_start - (int)process->offset_column;
+    int visible_end = i == process_command ? (int)cols : printed - (int)process->offset_column;
+    if (visible_start < 0)
+      visible_start = 0;
+    if (visible_end > (int)cols)
+      visible_end = (int)cols;
+    if (visible_start < visible_end && process->header_region_count < process_field_count)
+      process->header_regions[process->header_region_count++] =
+          (struct process_header_region){(short)visible_start, (short)visible_end, i};
   }
 
   mvwprintw(win, 0, 0, "%.*s", cols, &process_print_buffer[process->offset_column]);
@@ -2708,6 +2710,24 @@ static const int signalValues[ARRAY_SIZE(signalNames)] = {
 
 static const size_t nvtop_num_signals = ARRAY_SIZE(signalNames) - 1;
 
+static void option_row_regions_clear(struct option_window *option) { option->row_region_count = 0; }
+
+static void option_row_region_add(struct option_window *option, int row, unsigned option_index,
+                                  bool double_click) {
+  if (row < 0)
+    return;
+  if (option->row_region_count == option->row_region_capacity) {
+    unsigned capacity = option->row_region_capacity ? option->row_region_capacity * 2 : 16;
+    struct option_row_region *regions = realloc(option->row_regions, capacity * sizeof(*regions));
+    if (!regions)
+      return;
+    option->row_regions = regions;
+    option->row_region_capacity = capacity;
+  }
+  option->row_regions[option->row_region_count++] =
+      (struct option_row_region){(short)row, option_index, double_click};
+}
+
 static void draw_kill_option(struct nvtop_interface *interface) {
   WINDOW *win = interface->process.option_window.option_win;
   wattr_set(win, A_REVERSE, green_color, NULL);
@@ -2726,6 +2746,7 @@ static void draw_kill_option(struct nvtop_interface *interface) {
     }
     wprintw(win, "%*zu %s", 2, i, signalNames[i]);
     getyx(win, rows, cols);
+    option_row_region_add(&interface->process.option_window, rows, i, false);
 
     for (unsigned int j = cols; j < option_window_size; ++j)
       wprintw(win, " ");
@@ -2750,6 +2771,7 @@ static void draw_sort_option(struct nvtop_interface *interface) {
     }
     wprintw(win, "Cancel");
     getyx(win, rows, cols);
+    option_row_region_add(&interface->process.option_window, rows, 0, true);
     for (unsigned int j = cols; j < option_window_size; ++j)
       wprintw(win, " ");
     if (interface->process.option_window.selected_row == 0) {
@@ -2773,6 +2795,7 @@ static void draw_sort_option(struct nvtop_interface *interface) {
         }
         wprintw(win, "%s", columnName[field]);
         getyx(win, rows, cols);
+        option_row_region_add(&interface->process.option_window, rows, option_index + 1, true);
         for (unsigned int j = cols; j < option_window_size; ++j)
           wprintw(win, " ");
 
@@ -2788,6 +2811,7 @@ static void draw_sort_option(struct nvtop_interface *interface) {
 }
 
 static void update_process_option_win(struct nvtop_interface *interface) {
+  option_row_regions_clear(&interface->process.option_window);
   unsigned int rows, cols;
   getmaxyx(interface->process.option_window.option_win, rows, cols);
   rows -= 1;
@@ -3368,6 +3392,8 @@ void update_window_size_to_terminal_size(struct nvtop_interface *inter) {
   erase();
   refresh();
   refresh();
+  // endwin/refresh restore the terminal; ask it again for mouse reports
+  apply_mouse_support(inter);
   // Setup changes need the current extra header rows before rebuilding. Let
   // the next draw combine that pending layout with the new terminal size.
   if (inter->relayout_pending)
@@ -3623,15 +3649,17 @@ static struct mouse_target process_list_click(struct nvtop_interface *interface,
     if (!wenclose(win, y, x))
       return none;
     int row = y - getbegy(win);
-    // The title, then the rows from the offset on, Cancel first
-    unsigned count = option_window->state == nvtop_option_state_kill
-                         ? nvtop_num_signals + 1
-                         : process_field_displayed_count(interface->options.process_fields_displayed) + 1;
-    if (row < 1 || option_window->offset + row - 1 >= count)
+    const struct option_row_region *clicked = NULL;
+    for (unsigned i = 0; i < option_window->row_region_count; ++i)
+      if (option_window->row_regions[i].row == row) {
+        clicked = &option_window->row_regions[i];
+        break;
+      }
+    if (!clicked)
       return none;
-    option_window->selected_row = option_window->offset + row - 1;
+    option_window->selected_row = clicked->option;
     option_window->last_key_was_number = false;
-    if (option_window->state == nvtop_option_state_kill)
+    if (!clicked->double_click)
       return none;
     return (struct mouse_target){.kind = mouse_target_sort_row, .row = option_window->selected_row};
   }
@@ -3643,8 +3671,14 @@ static struct mouse_target process_list_click(struct nvtop_interface *interface,
     // Not while the filter is typed, when the keys cannot sort either
     if (option_window->state != nvtop_option_state_hidden)
       return none;
-    enum process_field field =
-        process_field_at_column(col + process->offset_column, interface->options.process_fields_displayed);
+    enum process_field field = process_field_count;
+    for (unsigned i = 0; i < process->header_region_count; ++i) {
+      const struct process_header_region *region = &process->header_regions[i];
+      if (col >= region->start && col < region->end) {
+        field = region->field;
+        break;
+      }
+    }
     if (field == process_field_count)
       return none;
     if (interface->options.process_sort_count && interface->options.process_sort_fields[0] == field)
@@ -3711,7 +3745,7 @@ static bool next_mouse_event(struct nvtop_interface *interface, MEVENT *event) {
   while (getmouse(&read) == OK)
     if (count < MAX_PENDING_MOUSE_EVENTS)
       read_events[count++] = read;
-  bool reverse = mouse_event_order != mouse_order_oldest_first;
+  bool reverse = mouse_event_order != mouse_event_order_oldest_first;
   for (unsigned i = 0; i < count; ++i)
     if (interface->pending_mouse_count < MAX_PENDING_MOUSE_EVENTS)
       interface->pending_mouse[interface->pending_mouse_count++] = read_events[reverse ? count - 1 - i : i];
@@ -3738,8 +3772,12 @@ int interface_mouse_event(struct nvtop_interface *interface) {
 #ifdef BUTTON5_PRESSED
   wheel_down = event.bstate & BUTTON5_PRESSED;
 #endif
-  if (wheel_up || wheel_down)
+  if (wheel_up || wheel_down) {
+    // A wheel turn between clicks breaks a double-click
+    interface->last_click.target.kind = mouse_target_none;
+    interface->last_bar_click.active = false;
     return mouse_wheel(interface, event.y, event.x, wheel_up);
+  }
   if (!(event.bstate & BUTTON1_PRESSED))
     return ERR;
   nvtop_time now;
@@ -3754,17 +3792,21 @@ int interface_mouse_event(struct nvtop_interface *interface) {
       if (col >= region->start && col < region->end)
         key = region->key;
     }
+    if (key == ERR) {
+      interface->last_bar_click.active = false;
+      return ERR;
+    }
     // A double-click on a shortcut acts once: the second click would toggle
     // back what the first did, or land on another shortcut once the bar is
     // drawn again. A third click soon after is ignored too. Clicks elsewhere
     // on the bar act at once.
-    bool repeated = interface->bar_clicked && col == interface->last_bar_column &&
-                    nvtop_difftime(interface->last_bar_click, now) <= MOUSE_DOUBLE_CLICK_SECONDS;
-    interface->bar_clicked = true;
-    interface->last_bar_click = now;
-    interface->last_bar_column = col;
+    bool repeated = interface->last_bar_click.active && col == interface->last_bar_click.column &&
+                    nvtop_difftime(interface->last_bar_click.when, now) <= MOUSE_DOUBLE_CLICK_SECONDS;
+    interface->last_bar_click = (struct bar_click){now, (short)col, true};
     return repeated ? ERR : key;
   }
+  // A click elsewhere breaks a double-click on a shortcut
+  interface->last_bar_click.active = false;
   struct mouse_target target = interface->setup_win.visible ? handle_setup_win_click(interface, event.y, event.x)
                                                             : process_list_click(interface, event.y, event.x);
   // A second click on the same target applies it, as Enter does
@@ -3775,6 +3817,54 @@ int interface_mouse_event(struct nvtop_interface *interface) {
   }
   interface->last_click = (struct mouse_click){target, now};
   return ERR;
+}
+
+int interface_decode_key(int key, struct nvtop_interface *interface) {
+  if (key == KEY_MOUSE)
+    return interface_mouse_event(interface);
+  return key;
+}
+
+enum interface_input_result interface_dispatch_key(int key, struct nvtop_interface *interface, unsigned flags) {
+  if (key == KEY_MOUSE) {
+    key = interface_mouse_event(interface);
+    if (key == ERR)
+      return interface_input_ignored;
+  }
+  if (key == ERR)
+    return interface_input_ignored;
+  // Text editors consume keys such as q before they reach the main shortcuts.
+  if (interface_is_typing_text(interface) && key != KEY_RESIZE) {
+    interface_key(key, interface);
+    return interface_input_handled;
+  }
+  switch (key) {
+  case 27: // ESC alone
+    if (is_escape_for_quit(interface) && !interface_escape_clears_filter(interface))
+      return interface_input_quit;
+    interface_key(27, interface);
+    return interface_input_handled;
+  case KEY_F(10):
+    return is_escape_for_quit(interface) ? interface_input_quit : interface_input_handled;
+  case 'q':
+    return interface_input_quit;
+  case KEY_RESIZE:
+    update_window_size_to_terminal_size(interface);
+    return interface_input_handled;
+  case KEY_F(9):
+    if (!(flags & interface_input_allow_signal))
+      return interface_input_ignored;
+    interface_key(key, interface);
+    return interface_input_handled;
+  case KEY_F(12):
+    if (!(flags & interface_input_allow_save))
+      return interface_input_ignored;
+    interface_key(key, interface);
+    return interface_input_handled;
+  default:
+    interface_key(key, interface);
+    return interface_input_handled;
+  }
 }
 
 bool interface_freeze_processes(struct nvtop_interface *interface) {

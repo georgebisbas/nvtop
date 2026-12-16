@@ -1158,6 +1158,109 @@ cleanup:
   return failure == NULL;
 }
 
+// A click elsewhere on the bar breaks the double-click guard: a later click
+// on the same shortcut acts again instead of being ignored.
+static bool check_click_elsewhere_resets_shortcut_double_click(void) {
+  struct nvtop_interface *interface = NULL;
+  CHECK(resize_terminal(40, 180));
+  struct gpu_info gpu = {0};
+  struct gpu_process processes[2] = {0};
+  LIST_HEAD(devices);
+  initialize_gpu(&gpu, 0, 0);
+  gpu.processes = processes;
+  gpu.processes_count = 2;
+  list_add_tail(&gpu.list, &devices);
+  for (unsigned i = 0; i < 2; ++i) {
+    processes[i].pid = 100 + i;
+    processes[i].type = gpu_process_compute;
+  }
+  nvtop_interface_option options = {0};
+  alloc_interface_options_internals(NULL, 1, &devices, &options);
+  options.hide_plots = true;
+  options.hide_device_headers = true;
+  options.process_fields_displayed = process_default_displayed_field();
+  interface = initialize_curses(1, 1, 0, options);
+  draw_gpu_info_ncurses(1, &devices, interface);
+  CHECK(interface->shortcut_regions.count > 0);
+  int col = -1;
+  for (unsigned i = 0; i < interface->shortcut_regions.count; ++i)
+    if (interface->shortcut_regions.regions[i].key == KEY_F(4)) {
+      col = interface->shortcut_regions.regions[i].start;
+      break;
+    }
+  CHECK(col >= 0);
+  flushinp();
+  WINDOW *bar = interface->shortcut_window;
+  MEVENT click_shortcut = {.y = getbegy(bar), .x = getbegx(bar) + col, .bstate = BUTTON1_PRESSED};
+  CHECK(ungetmouse(&click_shortcut) == OK);
+  CHECK(interface_mouse_event(interface) == KEY_F(4));
+  WINDOW *list = interface->process.process_win;
+  MEVENT click_list = {.y = getbegy(list) + 1, .x = getbegx(list) + 2, .bstate = BUTTON1_PRESSED};
+  CHECK(ungetmouse(&click_list) == OK);
+  CHECK(interface_mouse_event(interface) == ERR);
+  CHECK(ungetmouse(&click_shortcut) == OK);
+  CHECK(interface_mouse_event(interface) == KEY_F(4));
+cleanup:
+  if (interface)
+    clean_ncurses(interface);
+  return failure == NULL;
+}
+
+// The probe detects the queue order, and next_mouse_event honors both possible
+// orders, whichever this ncurses returns.
+#ifdef BUTTON5_PRESSED
+static bool check_mouse_event_order_both_ways(void) {
+  struct nvtop_interface *interface = NULL;
+  enum mouse_event_order saved_order = interface_mouse_event_order();
+  CHECK(resize_terminal(40, 180));
+  struct gpu_info gpus[2] = {0};
+  struct gpu_process processes[8] = {0};
+  LIST_HEAD(devices);
+  for (unsigned i = 0; i < 2; ++i) {
+    initialize_gpu(&gpus[i], i, 0);
+    gpus[i].processes = &processes[i * 4];
+    gpus[i].processes_count = 4;
+    list_add_tail(&gpus[i].list, &devices);
+  }
+  for (unsigned i = 0; i < 8; ++i) {
+    processes[i].pid = 100 + i;
+    processes[i].type = gpu_process_compute;
+  }
+  nvtop_interface_option options = {0};
+  alloc_interface_options_internals(NULL, 2, &devices, &options);
+  options.hide_plots = true;
+  options.hide_device_headers = true;
+  options.process_fields_displayed = process_default_displayed_field();
+  interface = initialize_curses(2, 2, 0, options);
+  draw_gpu_info_ncurses(2, &devices, interface);
+  enum mouse_event_order actual = interface_mouse_event_order();
+  CHECK(actual == mouse_event_order_newest_first || actual == mouse_event_order_oldest_first);
+  const enum mouse_event_order orders[] = {mouse_event_order_newest_first, mouse_event_order_oldest_first};
+  for (unsigned o = 0; o < ARRAY_SIZE(orders); ++o) {
+    interface_set_mouse_event_order(orders[o]);
+    interface->process.selected_row = 0;
+    interface->process.offset = 0;
+    flushinp();
+    WINDOW *list = interface->process.process_win;
+    MEVENT event = {.y = getbegy(list) + 2, .x = getbegx(list) + 2, .bstate = BUTTON5_PRESSED};
+    for (unsigned i = 0; i < 3; ++i)
+      CHECK(ungetmouse(&event) == OK);
+    event.bstate = BUTTON4_PRESSED;
+    CHECK(ungetmouse(&event) == OK);
+    for (unsigned i = 0; i < 4; ++i)
+      CHECK(interface_mouse_event(interface) == ERR);
+    // Chronological order ends on the fourth row; reversed order on the seventh
+    CHECK(interface->process.selected_row == (orders[o] == actual ? 4 : 7));
+  }
+cleanup:
+  if (saved_order != mouse_event_order_unknown)
+    interface_set_mouse_event_order(saved_order);
+  if (interface)
+    clean_ncurses(interface);
+  return failure == NULL;
+}
+#endif
+
 // The mouse is on by default. Turned off in the setup window, F12 saves it;
 // turned off for the run, as --no-mouse does, it is not saved.
 static bool check_mouse_support_saved(void) {
@@ -1255,6 +1358,16 @@ int main(void) {
     fprintf(stderr, "No signal on double-click check failed: %s\n", failure);
     return EXIT_FAILURE;
   }
+  if (!check_click_elsewhere_resets_shortcut_double_click()) {
+    fprintf(stderr, "Shortcut click reset check failed: %s\n", failure);
+    return EXIT_FAILURE;
+  }
+#ifdef BUTTON5_PRESSED
+  if (!check_mouse_event_order_both_ways()) {
+    fprintf(stderr, "Mouse event order check failed: %s\n", failure);
+    return EXIT_FAILURE;
+  }
+#endif
   if (!check_mouse_support_saved()) {
     fprintf(stderr, "Mouse support check failed: %s\n", failure);
     return EXIT_FAILURE;
